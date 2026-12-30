@@ -1,0 +1,131 @@
+name: Build Ares Android 17 Kernel (6.12)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ares-android17-build
+    paths:
+      - '.github/workflows/build-ares-android17.yml'
+      - 'arch/arm64/configs/**'
+      - 'arch/arm64/boot/dts/**'
+      - 'drivers/**'
+      - 'fs/**'
+      - 'include/**'
+      - 'kernel/**'
+      - 'lib/**'
+      - 'mm/**'
+      - 'net/**'
+      - 'scripts/**'
+      - 'security/**'
+      - 'sound/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ares-android17-kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build MT6893 Ares (arm64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      ARCH: arm64
+      LLVM: "1"
+      KBUILD_BUILD_USER: AresKernelBuilder
+      KBUILD_BUILD_HOST: github-actions
+      SOURCE_DATE_EPOCH: ${{ github.event.repository.pushed_at || github.run_id }}
+
+    steps:
+      - name: Checkout selected branch
+        uses: actions/checkout@v4
+        with:
+          ref: ares-android17-build
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential clang clang-18 device-tree-compiler \
+            flex gcc-aarch64-linux-gnu git kmod libelf-dev libssl-dev \
+            lld llvm pahole python3 python3-dev rsync
+
+      - name: Show toolchain and source identity
+        run: |
+          clang --version
+          ld.lld --version
+          make --version
+          git rev-parse --short=12 HEAD
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' Makefile | head -3
+
+      - name: Configure Ares kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          make O=out ARCH=arm64 LLVM=1 gki_defconfig
+          scripts/kconfig/merge_config.sh -m -O out \
+            out/.config arch/arm64/configs/vendor/ares.config \
+            2>&1 | tee out/ares-config-merge.log
+          make O=out ARCH=arm64 LLVM=1 olddefconfig
+          cp out/.config out/ares-final.config
+          grep -E '^(CONFIG_ARCH_MEDIATEK|CONFIG_LOCALVERSION|CONFIG_MODULES|CONFIG_MODVERSIONS|CONFIG_LRU_GEN|CONFIG_DAMON)=' out/.config || true
+          if ! grep -q '^CONFIG_ARCH_MEDIATEK=y$' out/.config; then
+            echo "ERROR: CONFIG_ARCH_MEDIATEK was not enabled" >&2
+            exit 1
+          fi
+
+      - name: Build kernel, modules and device trees
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            Image modules dtbs 2>&1 | tee out/build.log
+
+      - name: Verify Ares build outputs
+        run: |
+          set -euo pipefail
+          test -s out/arch/arm64/boot/Image
+          test -s out/arch/arm64/boot/dts/mediatek/mt6893.dtb
+          test -s out/arch/arm64/boot/dts/mediatek/ares.dtbo
+          file out/arch/arm64/boot/Image
+          file out/arch/arm64/boot/dts/mediatek/mt6893.dtb
+          file out/arch/arm64/boot/dts/mediatek/ares.dtbo
+
+      - name: Install kernel modules
+        run: |
+          make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            INSTALL_MOD_PATH="$GITHUB_WORKSPACE/out/modules" modules_install
+          depmod -b "$GITHUB_WORKSPACE/out/modules" "$(make -s O=out ARCH=arm64 kernelrelease)"
+
+      - name: Package separate kernel artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp out/arch/arm64/boot/Image dist/Image
+          cp out/arch/arm64/boot/dts/mediatek/mt6893.dtb dist/mt6893.dtb
+          cp out/arch/arm64/boot/dts/mediatek/ares.dtbo dist/ares.dtbo
+          cp out/ares-final.config dist/kernel.config
+          cp out/build.log dist/build.log
+          cp out/ares-config-merge.log dist/config-merge.log
+          tar -czf dist/modules.tar.gz -C out/modules .
+          {
+            echo "commit=$(git rev-parse HEAD)"
+            echo "branch=ares-android17-build"
+            echo "kernelrelease=$(make -s O=out ARCH=arm64 kernelrelease)"
+            echo "soc=MediaTek MT6893"
+            echo "device=ares"
+          } > dist/BUILD-INFO.txt
+
+      - name: Upload Ares kernel artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ares-android17-6.12-${{ github.run_number }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
