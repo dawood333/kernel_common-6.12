@@ -37,7 +37,6 @@ jobs:
       LLVM: "1"
       KBUILD_BUILD_USER: AresKernelBuilder
       KBUILD_BUILD_HOST: github-actions
-      SOURCE_DATE_EPOCH: ${{ github.event.repository.pushed_at || github.run_id }}
 
     steps:
       - name: Checkout selected branch
